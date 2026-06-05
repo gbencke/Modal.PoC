@@ -1,0 +1,73 @@
+{{ bos_token }}
+{%- if messages[0]['role'] == 'system' -%}
+    {%- if messages[0]['content'] is string -%}
+        {%- set system_content = messages[0]['content'] -%}
+    {%- else -%}
+        {%- set system_content = messages[0]['content'][0]['text'] -%}
+    {%- endif -%}
+    {%- set loop_messages = messages[1:] -%}
+{%- else -%}
+    {%- set system_content = "" -%}
+    {%- set loop_messages = messages -%}
+{%- endif -%}
+{%- if tools -%}
+    {%- set tool_block %}
+You have access to the following tools. When you want to use a tool respond ONLY with a raw JSON object on a single line — no markdown, no code fences — using this exact structure:
+{"name": "tool_name", "arguments": {"arg1": "value1"}}
+
+Available tools:
+{% for tool in tools %}
+- name: {{ tool.function.name }}
+  description: {{ tool.function.description }}
+  parameters: {{ tool.function.parameters | tojson }}
+{% endfor %}
+    {%- endset -%}
+    {%- if system_content -%}
+        {%- set first_user_prefix = system_content | trim + "\n\n" + tool_block | trim + "\n\n" -%}
+    {%- else -%}
+        {%- set first_user_prefix = tool_block | trim + "\n\n" -%}
+    {%- endif -%}
+{%- elif system_content -%}
+    {%- set first_user_prefix = system_content | trim + "\n\n" -%}
+{%- else -%}
+    {%- set first_user_prefix = "" -%}
+{%- endif -%}
+{%- for message in loop_messages -%}
+    {%- if message['role'] == 'user' -%}
+        {{ '<start_of_turn>user\n' }}
+        {{- (first_user_prefix if loop.first else "") }}
+        {%- if message['content'] is string -%}
+            {{ message['content'] | trim }}
+        {%- elif message['content'] is iterable -%}
+            {%- for item in message['content'] -%}
+                {%- if item['type'] == 'image' -%}{{ '<start_of_image>' }}
+                {%- elif item['type'] == 'text' -%}{{ item['text'] | trim }}
+                {%- endif -%}
+            {%- endfor -%}
+        {%- endif -%}
+        {{ '<end_of_turn>\n' }}
+    {%- elif message['role'] == 'assistant' -%}
+        {{ '<start_of_turn>model\n' }}
+        {%- if message.get('tool_calls') -%}
+            {%- for tc in message['tool_calls'] -%}
+                {{ '{"name": "' + tc.function.name + '", "arguments": ' + tc.function.arguments + '}' }}
+                {%- if not loop.last %}{{ '\n' }}{% endif %}
+            {%- endfor -%}
+        {%- elif message['content'] is string -%}
+            {{ message['content'] | trim }}
+        {%- elif message['content'] is iterable -%}
+            {%- for item in message['content'] -%}
+                {%- if item['type'] == 'text' -%}{{ item['text'] | trim }}{% endif %}
+            {%- endfor -%}
+        {%- endif -%}
+        {{ '<end_of_turn>\n' }}
+    {%- elif message['role'] == 'tool' -%}
+        {{ '<start_of_turn>user\n' }}
+        {%- set _result = message['content'] | trim -%}
+        {{ '<tool_response>\n' + _result + '\n</tool_response>\n' }}
+        {{ '<end_of_turn>\n' }}
+    {%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+    {{ '<start_of_turn>model\n' }}
+{%- endif -%}
