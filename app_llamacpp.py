@@ -47,7 +47,7 @@ MINUTES    = 60  # seconds
 # llama-server binary path inside ghcr.io/ggml-org/llama.cpp:server-cuda
 LLAMA_BIN  = "/app/llama-server"
 
-OMP_MODELS_YML = os.path.expanduser("~/.omp/agent/models.yml")
+PI_MODELS_JSON = os.path.expanduser("~/.pi/agent/models.json")
 
 # ---------------------------------------------------------------------------
 # Container image
@@ -314,32 +314,24 @@ class LlamaCppServer:
 # ---------------------------------------------------------------------------
 
 @app.local_entrypoint()
-def configure_omp() -> None:
-    """Resolve the deployed endpoint URL and patch ~/.omp/agent/models.yml.
+def configure_pi() -> None:
+    """Resolve the deployed endpoint URL and patch ~/.pi/agent/models.json.
 
     Run after `modal deploy app_llamacpp.py`:
 
         modal run app_llamacpp.py
 
-    The function derives the URL from ~/.modal.toml (same strategy as app.py).
-    The modal-deepseek-r1 provider entry is created or updated (idempotent).
+    Derives the workspace slug from ~/.modal.toml and upserts the
+    modal-deepseek-r1 provider entry (idempotent).
     """
+    import json
     import pathlib
     import sys
 
-    from ruamel.yaml import YAML
-
-    yaml = YAML()
-    yaml.preserve_quotes = True
-    yaml.width = 120
-
     print("=" * 60)
-    print("  configure_omp — patching ~/.omp/agent/models.yml")
+    print("  configure_pi — patching ~/.pi/agent/models.json")
     print("=" * 60)
 
-    # ------------------------------------------------------------------
-    # 1. Resolve the deployed URL
-    # ------------------------------------------------------------------
     base_url: str | None = None
 
     print("\nResolving deployed URL from ~/.modal.toml...")
@@ -350,7 +342,6 @@ def configure_omp() -> None:
         with modal_cfg.open("rb") as f:
             cfg = tomllib.load(f)
 
-        # Active profile: MODAL_PROFILE env var → section with {"active": true} → "default".
         profile = os.environ.get("MODAL_PROFILE")
         if not profile:
             for name, section in cfg.items():
@@ -390,20 +381,17 @@ def configure_omp() -> None:
             file=sys.stderr,
         )
 
-    # ------------------------------------------------------------------
-    # 2. Patch models.yml
-    # ------------------------------------------------------------------
-    models_path = pathlib.Path(OMP_MODELS_YML)
+    models_path = pathlib.Path(PI_MODELS_JSON)
     if not models_path.exists():
         print(
-            f"\n[ERROR] {models_path} not found — is oh-my-pi installed?",
+            f"\n[ERROR] {models_path} not found — is .pi installed?",
             file=sys.stderr,
         )
         sys.exit(1)
 
     print(f"\nLoading {models_path}...")
     with models_path.open() as f:
-        data = yaml.load(f) or {}
+        data = json.load(f)
 
     providers = data.setdefault("providers", {})
     action = "Updated" if "modal-deepseek-r1" in providers else "Added"
@@ -411,20 +399,15 @@ def configure_omp() -> None:
     providers["modal-deepseek-r1"] = {
         "baseUrl": base_url,
         "api": "openai-completions",
-        "auth": "none",
+        "apiKey": "not-needed",
         "models": [
-            {
-                "id": MODEL_NAME,
-                "name": "DeepSeek R1 70B Q4_K_M (Modal H200, llama.cpp, 128k)",
-                "input": ["text"],
-                "contextWindow": 131072,
-                "maxTokens": 8192,
-            }
+            {"id": MODEL_NAME, "contextWindow": 131072, "maxTokens": 8192},
         ],
     }
 
     with models_path.open("w") as f:
-        yaml.dump(data, f)
+        json.dump(data, f, indent=2)
+        f.write("\n")
 
     print(f"\n{action} provider 'modal-deepseek-r1' in {models_path}")
     print(f"  baseUrl  : {base_url}")
@@ -432,5 +415,5 @@ def configure_omp() -> None:
     print(f"  quant    : Q4_K_M (~42.5 GB)")
     print(f"  context  : 131072 tokens (128k)")
     print()
-    print("Restart oh-my-pi to pick up the new provider.")
+    print("Restart .pi to pick up the new provider.")
     print("=" * 60)

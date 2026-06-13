@@ -41,7 +41,7 @@ SPECULATIVE_DRAFT = "google/gemma-4-26B-A4B-it-assistant"
 VLLM_PORT = 8000
 MINUTES = 60  # seconds
 
-OMP_MODELS_YML = os.path.expanduser("~/.omp/agent/models.yml")
+PI_MODELS_JSON = os.path.expanduser("~/.pi/agent/models.json")
 
 # ---------------------------------------------------------------------------
 # Container image
@@ -344,30 +344,22 @@ class VllmServer:
 # ---------------------------------------------------------------------------
 
 @app.local_entrypoint()
-def configure_omp() -> None:
-    """Resolve the deployed endpoint URL and patch ~/.omp/agent/models.yml.
+def configure_pi() -> None:
+    """Resolve the deployed endpoint URL and patch ~/.pi/agent/models.json.
 
     Run after `modal deploy app.py`:
 
         modal run app.py
 
-    The function attempts two strategies to discover the URL:
-    1. Modal Python SDK  — modal.Cls.lookup() → Function.web_url
-    2. ~/.modal.toml     — derive URL from workspace_username field
-
-    The modal-gemma4 provider entry is created or updated (idempotent).
+    Derives the workspace slug from ~/.modal.toml and upserts the
+    modal-gemma4 provider entry (idempotent).
     """
+    import json
     import pathlib
     import sys
 
-    from ruamel.yaml import YAML
-
-    yaml = YAML()
-    yaml.preserve_quotes = True
-    yaml.width = 120
-
     print("=" * 60)
-    print("  configure_omp — patching ~/.omp/agent/models.yml")
+    print("  configure_pi — patching ~/.pi/agent/models.json")
     print("=" * 60)
 
     # ------------------------------------------------------------------
@@ -375,8 +367,6 @@ def configure_omp() -> None:
     # ------------------------------------------------------------------
     base_url: str | None = None
 
-    # Derive the deployed URL from ~/.modal.toml.
-    # The active profile name is the workspace slug used in endpoint hostnames.
     print("\nResolving deployed URL from ~/.modal.toml...")
     try:
         import tomllib
@@ -385,7 +375,6 @@ def configure_omp() -> None:
         with modal_cfg.open("rb") as f:
             cfg = tomllib.load(f)
 
-        # Active profile: MODAL_PROFILE env var → section with {"active": true} → "default".
         profile = os.environ.get("MODAL_PROFILE")
         if not profile:
             for name, section in cfg.items():
@@ -414,9 +403,7 @@ def configure_omp() -> None:
         print(f"  Could not read ~/.modal.toml: {exc}")
 
     if not base_url:
-        base_url = (
-            "https://<workspace>--gemma4-26b-a4b-vllmserver-serve.modal.run/v1"
-        )
+        base_url = "https://<workspace>--gemma4-26b-a4b-vllmserver-serve.modal.run/v1"
         print(
             f"\n[WARN] Could not resolve URL automatically.\n"
             f"       Placeholder written — replace <workspace> manually.\n"
@@ -425,19 +412,19 @@ def configure_omp() -> None:
         )
 
     # ------------------------------------------------------------------
-    # 2. Patch models.yml
+    # 2. Patch ~/.pi/agent/models.json
     # ------------------------------------------------------------------
-    models_path = pathlib.Path(OMP_MODELS_YML)
+    models_path = pathlib.Path(PI_MODELS_JSON)
     if not models_path.exists():
         print(
-            f"\n[ERROR] {models_path} not found — is oh-my-pi installed?",
+            f"\n[ERROR] {models_path} not found — is .pi installed?",
             file=sys.stderr,
         )
         sys.exit(1)
 
     print(f"\nLoading {models_path}...")
     with models_path.open() as f:
-        data = yaml.load(f) or {}
+        data = json.load(f)
 
     providers = data.setdefault("providers", {})
     action = "Updated" if "modal-gemma4" in providers else "Added"
@@ -445,25 +432,20 @@ def configure_omp() -> None:
     providers["modal-gemma4"] = {
         "baseUrl": base_url,
         "api": "openai-completions",
-        "auth": "none",
+        "apiKey": "not-needed",
         "models": [
-            {
-                "id": MODEL_NAME,
-                "name": "Gemma 4 26B (Modal H200, 128k)",
-                "input": ["text"],
-                "contextWindow": 131072,
-                "maxTokens": 8192,
-            }
+            {"id": MODEL_NAME, "contextWindow": 131072, "maxTokens": 8192},
         ],
     }
 
     with models_path.open("w") as f:
-        yaml.dump(data, f)
+        json.dump(data, f, indent=2)
+        f.write("\n")
 
     print(f"\n{action} provider 'modal-gemma4' in {models_path}")
     print(f"  baseUrl  : {base_url}")
     print(f"  model id : {MODEL_NAME}")
     print(f"  context  : 131072 tokens (128k)")
     print()
-    print("Restart oh-my-pi to pick up the new provider.")
+    print("Restart .pi to pick up the new provider.")
     print("=" * 60)

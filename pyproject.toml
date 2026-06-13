@@ -6,5 +6,5 @@ dependencies = [
     "modal>=0.73",
     "openai>=1.76",
     "aiohttp>=3.9",
-    "ruamel.yaml>=0.18",
+    "ruamel-yaml>=0.18",
 ]
