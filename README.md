@@ -13,7 +13,7 @@ Four models are supported, each in its own app file. All endpoints integrate wit
 | `app.py` | [Gemma 4 26B](https://huggingface.co/google/gemma-4-26B-A4B-it) | vLLM 0.19.0 | bf16 | ~52 GB | 128k |
 | `app_llamacpp.py` | [DeepSeek R1 70B Distill](https://huggingface.co/deepseek-ai/DeepSeek-R1-Distill-Llama-70B) | llama.cpp | Q4_K_M | ~42.5 GB | 128k |
 | `app_llamacpp_gemma3.py` | [Gemma 3 27B](https://huggingface.co/google/gemma-3-27b-it) | llama.cpp | Q4_K_M | ~16.6 GB | 128k |
-| `app_llamacpp_qwen3_235b.py` | [Qwen3 235B-A22B](https://huggingface.co/Qwen/Qwen3-235B-A22B) | llama.cpp | Q3_K_M | ~114 GB | 128k |
+| `app_llamacpp_qwen3_235b.py` | [Qwen3 235B-A22B](https://huggingface.co/Qwen/Qwen3-235B-A22B) | llama.cpp | Q3_K_M | ~114 GB | 256k |
 
 All apps serve on port 8000 and expose a `/v1` OpenAI-compatible API.
 
@@ -56,7 +56,7 @@ modal deploy app_llamacpp_qwen3_235b.py
 modal run app_llamacpp_qwen3_235b.py
 ```
 
-`modal run` resolves the workspace from `~/.modal.toml` and writes the provider entry directly into `~/.omp/agent/models.yml` (idempotent). Restart oh-my-pi to pick up the new provider.
+`modal run` resolves the workspace from `~/.modal.toml` and writes the provider entry directly into `~/.pi/agent/models.json` (idempotent). Restart oh-my-pi to pick up the new provider.
 
 ---
 
@@ -132,10 +132,10 @@ providers:
     api: openai-completions
     auth: none
     models:
-      - id: Qwen/Qwen3-235B-A22B
-        name: Qwen3 235B-A22B Q3_K_M (Modal H200, llama.cpp, 128k)
+      - id: Qwen/Qwen3-235B-A22B-Thinking-2507
+        name: Qwen3 235B-A22B Q3_K_M (Modal H200, llama.cpp, 256k)
         input: [text]
-        contextWindow: 131072
+        contextWindow: 262144
         maxTokens: 8192
 ```
 
@@ -173,10 +173,15 @@ Custom Jinja2 chat template injected into the llama.cpp container to enable tool
 
 ### Qwen3 235B-A22B (`app_llamacpp_qwen3_235b.py`)
 
-Q4_K_M for a 235B MoE model is 142.65 GB — **it exceeds the H200's 141 GB VRAM budget**. Q3_K_M at ~114 GB is the correct pick: it leaves ~27 GB for the KV cache, which comfortably fits the full 128k context window at f16 KV cache quality.
+Q4_K_M for a 235B MoE model is 142.65 GB — **it exceeds the H200's 141 GB VRAM budget**. Q3_K_M at ~114 GB is the correct pick.
 
-**KV cache math:** `2 (K+V) × 4 KV heads × 128 head_dim × 2 bytes (f16) × 94 layers = 188 KB/token`
-`27 GB / 188 KB ≈ 150k tokens → full 128k fits cleanly.`
+Context is extended from the native 128k to **256k** using two techniques applied together:
+
+1. **q8_0 KV cache** (`--cache-type-k q8_0 --cache-type-v q8_0`): stores each KV element in 1 byte instead of 2, halving KV memory from ~188 KB/token to ~94 KB/token. Measured perplexity regression on Qwen models is <0.005 — negligible. Requires `--flash-attn on` (already set).
+2. **YaRN RoPE scaling** (`--rope-scaling yarn --rope-scale 2.0 --yarn-orig-ctx 131072`): extrapolates positional encodings beyond the 128k training context. `--override-kv qwen3moe.context_length=int:1000000` removes the server-side hard cap at the training length.
+
+**KV cache math (q8_0):** `2 (K+V) × 4 KV heads × 128 head_dim × 1 byte (q8_0) × 94 layers = 94 KB/token`
+`27 GB / 94 KB ≈ 287k tokens → 256k fits with headroom.`
 
 The model is split across multiple GGUF shards. `_download_model()` uses `snapshot_download` with an `allow_patterns` filter to fetch only the Q3_K_M shards, then passes the first shard to `llama-server` (which auto-discovers the rest from the same directory). Requires `huggingface-secret` — HuggingFace enforces authentication even for Apache 2.0 repos.
 

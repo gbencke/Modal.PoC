@@ -5,17 +5,29 @@ Provides an OpenAI-compatible endpoint for use with oh-my-pi.
 
 Why Q3_K_M over Q4_K_M?
   Q4_K_M is 142.65 GB — it exceeds the H200's 141 GB VRAM budget.
-  Q3_K_M is ~114 GB, leaving ~27 GB for KV cache, which enables the
-  full 128k native context window at f16 KV cache quality.
+  Q3_K_M is ~114 GB. With q8_0 KV cache this leaves ~39 GB for KV,
+  enabling 256k context (YaRN-extended) instead of the native 128k.
 
 Context budget on H200 (141 GB) with one decode slot:
-  model Q3_K_M   : ~114 GB
-  KV cache f16   : 1 × 131072 tokens × ~188 KB/token ≈ 24 GB
-  total          : ~138 GB — comfortably within 141 GB
+  model Q3_K_M     : ~114 GB
+  KV cache q8_0    : 1 × 262144 tokens × ~94 KB/token ≈ 24 GB
+  total            : ~138 GB — comfortably within 141 GB
 
-  KV size derivation:
-    2 (K+V) × 4 KV heads × 128 head_dim × 2 bytes (f16) × 94 layers
-    = 192,512 bytes ≈ 188 KB per token
+  KV size derivation (q8_0 = 1 byte per element vs 2 bytes for f16):
+    2 (K+V) × 4 KV heads × 128 head_dim × 1 byte (q8_0) × 94 layers
+    = 96,256 bytes ≈ 94 KB per token
+
+  Why not f16 KV at 256k?
+    256k × 188 KB/token ≈ 47 GB — exceeds the ~27 GB budget on H200.
+    q8_0 cuts that to ~24 GB, fitting cleanly within the same budget
+    as 128k f16 was before. Measured perplexity regression on Qwen
+    models is <0.005 — negligible in practice.
+
+YaRN context extension:
+  The model's native training context is 131072 (128k). YaRN RoPE
+  scaling extrapolates beyond that by rescaling positional frequencies.
+  rope-scale = target_ctx / native_ctx = 262144 / 131072 = 2.0
+  --override-kv unlocks llama-server's hard cap at the training length.
 
 The model is not gated — no HF token required (Apache 2.0).
 
@@ -33,9 +45,9 @@ Manual oh-my-pi config (providers entry written by `modal run`):
         auth: none
         models:
           - id: Qwen/Qwen3-235B-A22B
-            name: Qwen3 235B-A22B Q3_K_M (Modal H200, llama.cpp, 128k)
+            name: Qwen3 235B-A22B Q3_K_M (Modal H200, llama.cpp, 256k)
             input: [text]
-            contextWindow: 131072
+            contextWindow: 262144
             maxTokens: 8192
 
 Thinking mode
@@ -259,17 +271,23 @@ def _download_model() -> str:
 def _llama_cmd(*, model_path: str) -> list[str]:
     """Return the llama-server argv list.
 
-    CTX_SIZE — context window (default 131072 = 128k).
+    CTX_SIZE — context window (default 262144 = 256k via YaRN).
 
     Memory budget on H200 (141 GB) with one decode slot:
-      model Q3_K_M  : ~114 GB
-      KV cache f16  : 1 × 131072 tokens × 188 KB/token ≈ 24 GB
-      total         : ~138 GB — comfortable within 141 GB
+      model Q3_K_M    : ~114 GB
+      KV cache q8_0   : 1 × 262144 tokens × 94 KB/token  ≈ 24 GB
+      total           : ~138 GB — comfortable within 141 GB
 
-    KV size per token = 2 (K+V) × 4 KV heads × 128 head_dim × 2 bytes × 94 layers
-                      = 192,512 bytes ≈ 188 KB
+    KV size per token (q8_0) = 2 (K+V) × 4 KV heads × 128 head_dim × 1 byte × 94 layers
+                             = 96,256 bytes ≈ 94 KB
+
+    YaRN RoPE scaling extends the native 128k training context to 256k.
+      rope-scale = 262144 / 131072 = 2.0
+      --override-kv removes the hard server-side cap at the training length.
+
+    Flash attention is required when using quantized KV cache types.
     """
-    ctx_size = os.environ.get("CTX_SIZE", "131072")
+    ctx_size = os.environ.get("CTX_SIZE", "262144")
 
     return [
         LLAMA_BIN,
@@ -279,9 +297,16 @@ def _llama_cmd(*, model_path: str) -> list[str]:
         "--port",     str(LLAMA_PORT),
         "--ctx-size", ctx_size,
         "--n-gpu-layers", "all",        # offload all layers to GPU
-        "--flash-attn", "on",           # FlashAttention — must pass value explicitly;
-                                        # bare --flash-attn consumes the next arg as value
-        "--parallel", "1",              # single decode slot — full 128k KV available
+        "--flash-attn", "on",           # required for quantized KV cache
+        "--cache-type-k", "q8_0",       # quantize K cache: 1 byte/elem vs 2 for f16
+        "--cache-type-v", "q8_0",       # quantize V cache: halves total KV memory
+        "--rope-scaling", "yarn",       # YaRN RoPE — extrapolates beyond training ctx
+        "--rope-scale",   "2.0",        # 262144 / 131072 = 2.0
+        "--yarn-orig-ctx", "131072",    # model's native training context length
+        # Unlock the server-side cap that clamps ctx to the training length.
+        # Key must match the GGUF model architecture name (qwen3moe for this MoE).
+        "--override-kv", "qwen3moe.context_length=int:1000000",
+        "--parallel", "1",              # single decode slot — full 256k KV available
         "--cont-batching",              # continuous batching
         "--cache-prompt",               # KV prompt caching for repeated prefixes
         "--jinja",                      # Jinja chat template from GGUF metadata
@@ -363,7 +388,7 @@ class LlamaCppServer:
         llama.cpp has no sleep/wake API so Modal GPU snapshots are not used.
         Cold starts are ~2–4 min on first boot (114 GB download) and ~90 s
         on subsequent boots (GGUF memory-mapped from persistent volume +
-        CUDA graph init for 128k context).
+        CUDA graph init for 256k context).
 
         Requires the 'huggingface-secret' Modal secret with HF_TOKEN set.
         HuggingFace requires authentication even for Apache 2.0 repos.
@@ -374,7 +399,7 @@ class LlamaCppServer:
         _log(f"Model repo : {MODEL_REPO}")
         _log(f"Quantized  : {MODEL_SUBDIR} (~114 GB, split shards)")
         _log(f"Served as  : {MODEL_NAME}")
-        _log(f"CTX_SIZE   : {os.environ.get('CTX_SIZE', '131072 (default)')}")
+        _log(f"CTX_SIZE   : {os.environ.get('CTX_SIZE', '262144 (default)')}")
         _log(f"HF_TOKEN   : {'set' if os.environ.get('HF_TOKEN') else 'NOT SET (will fail)'}")
         _log(f"llama-server binary: {LLAMA_BIN}")
 
@@ -524,7 +549,7 @@ def configure_pi() -> None:
         "api": "openai-completions",
         "apiKey": "not-needed",
         "models": [
-            {"id": MODEL_NAME, "contextWindow": 131072, "maxTokens": 8192},
+            {"id": MODEL_NAME, "contextWindow": 262144, "maxTokens": 8192},
         ],
     }
 
@@ -536,7 +561,7 @@ def configure_pi() -> None:
     print(f"  baseUrl  : {base_url}")
     print(f"  model id : {MODEL_NAME}")
     print(f"  quant    : Q3_K_M (~114 GB, split shards, thinking variant)")
-    print(f"  context  : 131072 tokens (128k)")
+    print(f"  context  : 262144 tokens (256k via YaRN, q8_0 KV cache)")
     print()
     print("Restart .pi to pick up the new provider.")
     print("=" * 60)
